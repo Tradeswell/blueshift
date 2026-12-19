@@ -155,3 +155,13 @@
       (is (s/includes? (nth armed 2) "partner_marketplace_id is null"))
       (is (s/includes? (nth armed 2) "COALESCE(t.currency_code, '')"))
       (is (= without-delete (concat (take 2 armed) (drop 3 armed)))))))
+
+(deftest merge-insert-names-its-target-columns
+  ;; Without the column list the INSERT branch is positional: values land in the
+  ;; table's physical column order, not :full-columns order.
+  (with-redefs [redshift/prepare-statement (fn ([sql] sql) ([sql _] sql))]
+    (let [query (redshift/merge-from-staging-stmt target staging
+                                                  ["data_source" "update_ts" "partner_company_id"]
+                                                  ["partner_company_id"] [] {})]
+      (is (s/ends-with? query (str "WHEN NOT MATCHED THEN INSERT (data_source, update_ts, partner_company_id) "
+                                   "VALUES (" staging ".data_source, getdate(), " staging ".partner_company_id)"))))))
