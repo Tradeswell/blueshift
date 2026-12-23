@@ -122,6 +122,45 @@
 
 (def max-batch-files (parse-max-batch-files (System/getenv "BLUESHIFT_MAX_BATCH_FILES")))
 
+;; Bounds the rows one MERGE handles. S3 reports bytes in the listing; a row
+;; count would mean reading every file.
+(def default-max-batch-bytes (* 1024 1024 1024))
+
+(defn parse-max-batch-bytes
+  "Turns an env var string into a batch byte budget. Falls back to the default
+   silently when unset, and with a warning for a blank, non-numeric or
+   non-positive value."
+  [s]
+  (if (nil? s)
+    default-max-batch-bytes
+    (let [n (try (Long/parseLong (str/trim s)) (catch NumberFormatException _ nil))]
+      (if (and n (pos? n))
+        n
+        (do
+          (warn "Invalid BLUESHIFT_MAX_BATCH_BYTES value:" (pr-str s) "- using default" default-max-batch-bytes)
+          default-max-batch-bytes)))))
+
+(def max-batch-bytes (parse-max-batch-bytes (System/getenv "BLUESHIFT_MAX_BATCH_BYTES")))
+
+(defn take-batch
+  "Takes objects from the front until the next one would pass max-files or
+   max-bytes. Always takes the first, so a file over max-bytes still loads."
+  [max-files max-bytes objects]
+  (let [candidates (take max-files objects)
+        fitting    (->> (map :size candidates)
+                        (reductions +)
+                        (take-while #(<= % max-bytes))
+                        count)]
+    (vec (take (max 1 fitting) candidates))))
+
+(defn limit-reached
+  "Names the bound that closed batch, or none when batch holds every object."
+  [max-files batch objects]
+  (cond
+    (empty? (drop (count batch) objects)) "none"
+    (= max-files (count batch))           "files"
+    :else                                 "bytes"))
+
 (defn- step-scan
   [bucket directory]
   (try
@@ -136,8 +175,11 @@
               (do
                 (info "Watcher triggering import" (:table manifest))
                 (debug "Triggering load:" load)
-                (let [all-files (vec (take max-batch-files (map :key data-files)))]
-                  {:state :load, :table-manifest manifest, :files all-files}))
+                (let [batch (take-batch max-batch-files max-batch-bytes data-files)]
+                  {:state :load, :table-manifest manifest
+                   :files         (mapv :key batch)
+                   :batch-bytes   (reduce + (map :size batch))
+                   :limit-reached (limit-reached max-batch-files batch data-files)}))
               {:state :scan, :pause? true})))
         {:state :scan, :pause? true}))
     (catch clojure.lang.ExceptionInfo e
@@ -154,10 +196,13 @@
 (def import-timer (timer [(str *ns*) "importing-files" "time"]))
 
 (defn- step-load
-  [bucket table-manifest files]
+  [bucket {:keys [table-manifest files batch-bytes limit-reached]}]
   (let [redshift-manifest  (redshift/manifest bucket files)
         {:keys [key url]}  (redshift/put-manifest bucket redshift-manifest)]
-    (info "Importing" (count files) "data files to table" (:table table-manifest) "from manifest" url)
+    (info "Importing" (count files) "data files"
+          (format "(%d bytes; limits %d files, %d bytes; limit reached: %s)"
+                  batch-bytes max-batch-files max-batch-bytes limit-reached)
+          "to table" (:table table-manifest) "from manifest" url)
     (when (:add-status table-manifest)
       (sql/update-files-status files "processing"))
     (debug "Importing Redshift Manifest" redshift-manifest)
@@ -246,7 +291,7 @@
    {:keys [bucket directory] :as configuration}]
   (case state
     :scan   (step-scan   bucket directory)
-    :load   (step-load   bucket (:table-manifest world) (:files world))
+    :load   (step-load   bucket world)
     :delete (step-delete bucket (:files world))
     :stl-load-error (step-stl-load-error bucket (:table-manifest world) (:files world))))
 
