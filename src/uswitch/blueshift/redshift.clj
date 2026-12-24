@@ -225,9 +225,10 @@
                                                                                  "COALESCE(" target-table "." pk ", " (get-pk-null-value table-metadata pk) ") = "
                                                                                  "COALESCE(" staging-table "." pk ", " (get-pk-null-value table-metadata pk) ")"))))
         upsert-stmt (s/join ", " (for [c full-columns] (str c " = " (if (= c "update_ts") "getdate()" (str staging-table "." c)))))
+        insert-columns (s/join ", " full-columns)
         insert-stmt (s/join ", " (for [c full-columns] (if (= c "update_ts") "getdate()" (str staging-table "." c))))]
-    (prepare-statement (format "MERGE INTO %s USING %s ON %s %s WHEN MATCHED THEN UPDATE SET %s WHEN NOT MATCHED THEN INSERT VALUES (%s)"
-                               target-table staging-table pks-no-nulls-stmt pk-null-stmt upsert-stmt insert-stmt))))
+    (prepare-statement (format "MERGE INTO %s USING %s ON %s %s WHEN MATCHED THEN UPDATE SET %s WHEN NOT MATCHED THEN INSERT (%s) VALUES (%s)"
+                               target-table staging-table pks-no-nulls-stmt pk-null-stmt upsert-stmt insert-columns insert-stmt))))
 
 (defn append-from-staging-stmt [target-table staging-table keys]
   (let [join-columns (s/join " AND " (map #(str "s." % " = t." %) keys))
